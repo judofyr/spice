@@ -217,31 +217,39 @@ pub const ThreadPool = struct {
     fn waitForJob(self: *ThreadPool, worker: *Worker, job: *Job) bool {
         const exec_state = job.getExecuteState();
 
-        {
-            self.mutex.lock(self.io) catch @panic("cancelled lock");
-            defer self.mutex.unlock(self.io);
+        self.mutex.lock(self.io) catch @panic("cancelled lock");
+        defer self.mutex.unlock(self.io);
 
-            if (worker.shared_job == job) {
-                // This is the job we attempted to share with someone else, but before someone picked it up.
-                worker.shared_job = null;
-                self.execute_state_pool.destroy(exec_state);
-                return false;
-            }
+        if (worker.shared_job == job) {
+            // This is the job we attempted to share with someone else, but before someone picked it up.
+            worker.shared_job = null;
+            self.execute_state_pool.destroy(exec_state);
+            return false;
+        }
 
-            // Help out by picking up more work if it's available.
-            while (!exec_state.done.isSet()) {
-                if (self._popReadyJob()) |other_job| {
-                    self.mutex.unlock(self.io);
-                    defer self.mutex.lock(self.io) catch @panic("cancelled lock");
+        // Help out by picking up more work if it's available.
+        while (!exec_state.done.isSet()) {
+            if (self._popReadyJob()) |other_job| {
+                self.mutex.unlock(self.io);
+                defer self.mutex.lock(self.io) catch @panic("cancelled lock");
 
-                    worker.executeJob(other_job);
-                } else {
-                    break;
-                }
+                worker.executeJob(other_job);
+            } else {
+                self.mutex.unlock(self.io);
+                defer self.mutex.lock(self.io) catch @panic("cancelled lock");
+
+                exec_state.done.waitTimeout(self.io, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromNanoseconds(self.heartbeat_interval),
+                        .clock = .awake,
+                    },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => @panic("cancelled wait"),
+                };
             }
         }
 
-        exec_state.done.wait(self.io) catch @panic("cancelled wait");
         return true;
     }
 
